@@ -1,0 +1,105 @@
+rpc_transport acceptance verification
+python=3.11.2  pid=1854  clock=perf_counter
+
+==============================================================================
+SCENARIO 1 — 应用层停读 / 流控窗口耗尽 / 取消控制帧通道 / 多路复用
+==============================================================================
+  t=   0.013s  setup                        window=8192 chunk=2048 chunks=(240, 120, 200)
+  t=   0.015s  lanes-started                sids=(1, 3, 5)
+  t=   0.026s  peer-stopped-reading-A-C     consumed_A=8 consumed_C=8
+  t=   0.037s  window-exhausted             A=True C=True stall_ms=11.0
+  [PASS] A flow window exhausted (server credit=0)  (0)
+  [PASS] C flow window exhausted (server credit=0)
+  t=   0.290s  CANCEL-A-sent                sid=1
+  t=   0.291s  CANCEL_ACK-A-received        ack_ok=True ack_latency_ms=1.24 total_ms=1.5
+  [PASS] cancel receipt (CANCEL_ACK) arrives
+  [PASS] ACK latency while window exhausted < 1000ms  (1.2 ms)
+  t=   0.296s  unary-calls-during-stall     lat_ms=[2.4, 1.0, 0.9]
+  [PASS] unary responses still work while lanes are stalled  (latencies=[2.4, 1.0, 0.9]ms)
+  [PASS] unary latency < 3000ms each
+  t=   0.296s  lane-B-complete              done=True chunks=120 bytes=245760
+  [PASS] lane B (never paused) delivers all chunks in order  (chunks=120/120)
+  t=   0.297s  peer-resumed-reading-C       
+  t=   0.365s  lane-C-recovered             done=True chunks=200 first_chunk_after_resume_ms=0.1 full_drain_ms=68.4
+  [PASS] lane C resumes and delivers all chunks in order  (chunks=200/200)
+  [PASS] lane C first post-resume chunk < 2000ms  (0.1ms)
+  t=   0.366s  lane-A-consumer-terminal     terminal=True error=StreamCancelled after_resume_ms=0.1
+  [PASS] lane A consumer terminates with StreamCancelled after resume  (error=StreamCancelled('stream cancelled (reason=0, ack=0)'))
+
+  -- per-lane server accounting (S1) --
+    A(cancelled)     enq=  13f/  26624B written=  13f/  26624B dropped_pending=0f/0B inflight_cross=0 remote_cancel=True
+    B(ok)            enq= 121f/ 245760B written= 121f/ 245760B dropped_pending=0f/0B inflight_cross=0 remote_cancel=False
+    C(recovered)     enq= 201f/ 409600B written= 201f/ 409600B dropped_pending=0f/0B inflight_cross=0 remote_cancel=False
+  [PASS] A conservation: enqueued == written + dropped  (13 == 13 + 0)
+  [PASS] B conservation: enqueued == written + dropped (chunks+END)  (enq=121 written=121 seqs=120)
+  [PASS] C conservation: enqueued == written + dropped (chunks+END)  (enq=201 written=201 seqs=200)
+
+  -- ledger (complete packets vs request bytes) --
+    client: frames(w/r)=339/339 packets; request_bytes(w/r)=195/0; wire_bytes(w/r)=5970/686587; partial_writes=0 (339 syscalls); buffer peak=24576B (now=0B, overruns=0); cancel pending drop=0f/0B, inflight crossed=0f/0B, late=0f/0B
+    server: frames(w/r)=339/339 packets; request_bytes(w/r)=0/195; wire_bytes(w/r)=686587/5970; partial_writes=0 (339 syscalls); buffer peak=20610B (now=0B, overruns=0); cancel pending drop=0f/0B, inflight crossed=0f/0B, late=0f/0B
+  [PASS] request bytes booked separately on client  (195 == 195)
+  [PASS] request bytes match server side  (server read 195)
+  [PASS] complete packets counted (client frames_read > 0)  (frames_read=339)
+  t=   0.768s  control-priority-evidence    ack_write_delay_ms=0.72 ack_partial=0
+  [PASS] CANCEL_ACK written on control lane promptly (<500ms after CANCEL read)  (0.7ms after CANCEL processed)
+
+  -- buffer peak vs ceiling (S1) --
+    client  peak=  24576B (sampler 20480B @ 36.0ms) limit=49152B ratio=50.00% overruns=0
+  [PASS] S1 client buffer peak <= 49152B  (peak=24576B)
+  [PASS] S1 client no buffer-limit overruns
+    server  peak=  20610B (sampler 18549B @ 3.9ms) limit=49152B ratio=41.93% overruns=0
+  [PASS] S1 server buffer peak <= 49152B  (peak=20610B)
+  [PASS] S1 server no buffer-limit overruns
+
+==============================================================================
+SCENARIO 2 — 套接字层停读 / 部分写入 / 已发与待发交叉取消 / 恢复时序
+==============================================================================
+  t=   0.012s  client-reader-paused(socket-level) sndbuf=16384 rcvbuf=16384
+  t=   0.018s  bulk-lanes-started-while-peer-stopped sids=(1, 3)
+  t=   0.222s  socket-backpressure-stall    stalled=True partial_events=1 partial_bytes=104 write_syscalls=16 server_frames_written=16 A_outbox=15 B_outbox=18
+  [PASS] S2 socket backpressure established (pending outbox or partial write)  (A_outbox=15 B_outbox=18 partial=1)
+  t=   0.223s  CANCEL-A2-sent-while-socket-stalled 
+  [PASS] server read CANCEL even though its writer is blocked
+  t=   0.223s  server-processed-CANCEL      after_send_ms=0.25
+  t=   0.523s  client-reader-resumed        dwell_ms=300.0
+  t=   1.266s  CANCEL_ACK-A2-arrived        ack_ok=True ack_after_resume_ms=741.72 ack_total_ms=1042.52
+  [PASS] S2 cancel receipt arrives after resume
+  [PASS] S2 ACK is prompt once socket drains (<2000ms after resume)  (741.7 ms)
+  t=   1.475s  lane-B2-recovered            done=True chunks=24 bytes=98304 first_chunk_after_resume_ms=0.4 drain_ms=952.0
+  [PASS] S2 lane B recovers and delivers all 24 chunks in order  (chunks=24/24)
+  [PASS] S2 B first chunk after resume < 3000ms  (0.4ms)
+  [PASS] S2 B full drain after resume < 10000ms  (952ms)
+  [PASS] S2 lane A2 consumer sees cancellation  (error=StreamCancelled)
+
+  -- per-lane server accounting (S2 cross-cancel) --
+    A2(cancelled)    enq=25f/98304B written=10f/40960B dropped_pending=15f/57344B inflight_cross=1
+    B2(recovered)    enq=25f/98304B written=25f/98304B dropped_pending=0f/0B inflight_cross=0
+  [PASS] S2 A2 conservation: enqueued == written + dropped  (25 == 10 + 15)
+  [PASS] S2 A2 had cross-cancelled frames (pending drop or inflight)  (dropped=15 inflight=1)
+  [PASS] S2 B2 conservation (24 chunks + END all written)  (enq=25 written=25)
+
+  -- ledger (S2) --
+    client: frames(w/r)=28/36 packets; request_bytes(w/r)=2/0; wire_bytes(w/r)=487/139733; partial_writes=0 (28 syscalls); buffer peak=24576B (now=0B, overruns=0); cancel pending drop=0f/0B, inflight crossed=0f/0B, late=9f/36864B
+    server: frames(w/r)=36/28 packets; request_bytes(w/r)=0/2; wire_bytes(w/r)=139733/487; partial_writes=3 (39 syscalls); buffer peak=193149B (now=0B, overruns=0); cancel pending drop=15f/57344B, inflight crossed=1f/4096B, late=0f/0B
+  [PASS] S2 request bytes match (2 x 1B stream requests)
+  [PASS] S2 partial-write loop exercised over real socket (cumulative)  (3 short send() calls, 5963 short bytes, 39 send syscalls)
+  [PASS] S2 cross-cancel accounting conserved on the server ledger  (pending_drop=15f/57344B inflight_cross=1f/4096B)
+
+  -- buffer peak vs ceiling (S2) --
+    client  peak=  24576B (sampler 4130B @ 1254.5ms) limit=524288B ratio=4.69% overruns=0
+  [PASS] S2 client buffer peak <= 524288B  (peak=24576B)
+  [PASS] S2 client no buffer-limit overruns
+    server  peak= 193149B (sampler 164386B @ 10.7ms) limit=524288B ratio=36.84% overruns=0
+  [PASS] S2 server buffer peak <= 524288B  (peak=193149B)
+  [PASS] S2 server no buffer-limit overruns
+  t=   1.979s  write-order-around-ACK       sequence=[(0.0213, 'DATA', 1, 0), (0.0213, 'DATA', 3, 0), (1.0558, 'DATA', 1, 1), (1.0558, 'ACK', 1, 0)]
+  [PASS] S2 ACK present in writer log and emitted after cancel handling  (ack_index=17/36)
+
+##############################################################################
+SUMMARY
+##############################################################################
+  SCENARIO 1 — 应用层停读 / 流控窗口耗尽 / 取消控制帧通道 /    21/21 passed
+  SCENARIO 2 — 套接字层停读 / 部分写入 / 已发与待发交叉取消 /   19/19 passed
+
+  TOTAL: 40/40 checks passed
+  RESULT: ALL CHECKS PASSED
